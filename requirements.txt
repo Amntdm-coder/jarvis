@@ -3,3 +3,7 @@ sounddevice>=0.4.6,<0.6
 elevenlabs>=1.50,<3
 websockets>=13
 python-dotenv>=1.0,<2
+yfinance>=0.2.40,<1
+pyobjc-framework-Quartz>=10,<12
+openwakeword>=0.6,<0.7
+onnxruntime>=1.20,<2
