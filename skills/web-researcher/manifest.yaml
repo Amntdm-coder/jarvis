@@ -1,0 +1,23 @@
+schema_version: "1"
+name: web-researcher
+version: "0.1.0"
+author: anthony
+description: >
+  Tells Jarvis it may use its WebSearch/WebFetch tools to answer questions
+  that need current information (news, live prices, recent events) rather
+  than guessing from training data.
+tags:
+  - research
+  - web
+platforms:
+  - macos
+capabilities:
+  - web_search
+trigger_keywords:
+  - recherche
+  - cherche sur internet
+  - actualité
+  - actualités
+  - dernières nouvelles
+  - sur le web
+  - en ligne

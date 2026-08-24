@@ -1,0 +1,15 @@
+# Copy this directory to create a new skill: skills/<your-skill-name>/
+schema_version: "1"
+name: TEMPLATE
+version: "0.1.0"
+author: your-name
+description: One sentence describing what this skill adds to Jarvis.
+tags:
+  - example
+platforms:
+  - macos
+capabilities: []
+# Words/phrases that, if found in the user's question (case-insensitive
+# substring match), cause this skill's SYSTEM_PROMPT to be injected.
+trigger_keywords:
+  - example trigger phrase

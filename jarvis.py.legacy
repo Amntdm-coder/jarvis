@@ -47,10 +47,13 @@ Dashboard (http://127.0.0.1:8765/ by default, JARVIS_DASHBOARD_PORT to change):
 
 Market alerts (jarvis_alerts.json, tracked in git, edit freely):
   A JSON list of rules: [{"symbol": "VIX", "condition": "above", "value": 25,
-  "cooldown_min": 60}]. condition is "above" or "below". Valid symbols are exactly the
-  keys fetch_market_data() produces: S&P 500, Dow Jones, Nasdaq, Or, EUR/USD, VIX,
-  US10Y. Alerts are edge-triggered (fire once when the condition newly becomes true,
-  then re-arm after cooldown_min if it's still true) and spoken through the same voice
+  "cooldown_min": 60}]. condition is "above"/"below" (last price) or
+  "pct_above"/"pct_below" (%-change vs previous close — use this for daily-move
+  alerts so the threshold doesn't go stale as the underlying price moves). Valid
+  symbols are exactly the keys fetch_market_data() produces: S&P 500, Dow Jones,
+  Nasdaq, Or, EUR/USD, VIX, US10Y. Alerts are edge-triggered (fire once when the
+  condition newly becomes true, then re-arm after cooldown_min if it's still true)
+  and spoken through the same voice
   as everything else. Malformed rules are skipped with a warning, never crash the app.
 
 Auto-start at login (LaunchAgent, optional):
@@ -118,8 +121,11 @@ INPUT_SILENT_RMS = 0.001
 
 # Shape check: a spike only counts as a clap if it decays back under its own trigger
 # threshold within this many seconds, with a peak at least this far above threshold.
-CLAP_SHAPE_MAX_DECAY_S = 0.10
-CLAP_SHAPE_MIN_PEAK_RATIO = 1.15
+# Retuned after false triggers on close/loud speech (plosives like "Hey!") were
+# observed getting accepted at peak_ratio=1.17, decay=0.081s — real claps are a much
+# sharper, faster transient than that, so both bars were raised with margin.
+CLAP_SHAPE_MAX_DECAY_S = 0.07
+CLAP_SHAPE_MIN_PEAK_RATIO = 2.2
 
 DEBUG = (os.environ.get("JARVIS_DEBUG") or "").strip().lower() in ("1", "true", "yes")
 
@@ -688,6 +694,22 @@ def _afplay(path: Path) -> bool:
         return False
 
 
+# Local, free, no-quota fallback used whenever ElevenLabs is unavailable
+# (missing key, network error, quota exhausted, etc.) so Jarvis never goes
+# silent just because a paid API is down.
+JARVIS_SAY_VOICE = (os.environ.get("JARVIS_SAY_VOICE") or "Thomas").strip()
+
+
+def _say_blocking(text: str) -> bool:
+    try:
+        with _speech_lock:
+            subprocess.run(["say", "-v", JARVIS_SAY_VOICE, text], check=True)
+        return True
+    except (OSError, subprocess.CalledProcessError) as e:
+        log.warning("say fallback failed: %s", e)
+        return False
+
+
 def _fetch_tts_audio(text: str, voice_id: str, model_id: str, output_format: str) -> bytes | None:
     api_key = (os.environ.get("ELEVENLABS_API_KEY") or "").strip()
     if not api_key:
@@ -715,52 +737,52 @@ def _fetch_tts_audio(text: str, voice_id: str, model_id: str, output_format: str
 
 def speak(text: str) -> None:
     """Synthesize and play arbitrary text immediately, no caching — used for
-    voice-conversation replies (the market report has its own cached path)."""
+    voice-conversation replies (the market report has its own cached path).
+    Falls back to the local macOS `say` command if ElevenLabs is unavailable."""
     voice_id, model_id, output_format = elevenlabs_env_config()
-    if not voice_id:
-        log.warning("Set ELEVENLABS_VOICE_ID in the environment for spoken output.")
-        log.info("Text: %s", text)
+    raw = _fetch_tts_audio(text, voice_id, model_id, output_format) if voice_id else None
+    if raw is not None:
+        _afplay(_write_temp_mp3(raw))
         return
-    raw = _fetch_tts_audio(text, voice_id, model_id, output_format)
-    if raw is None:
-        log.info("Text: %s", text)
-        return
-    _afplay(_write_temp_mp3(raw))
+    log.info("Text: %s", text)
+    if not _say_blocking(text):
+        log.warning("No voice output available (ElevenLabs and say fallback both failed).")
 
 
 def speak_market_report(text: str) -> None:
+    """Falls back to the local macOS `say` command if ElevenLabs is
+    unavailable (no voice configured, network error, quota exhausted)."""
     voice_id, model_id, output_format = elevenlabs_env_config()
-    if not voice_id:
-        log.warning("Set ELEVENLABS_VOICE_ID in the environment for the spoken briefing.")
-        log.info("Market report text: %s", text)
-        return
+    if voice_id:
+        cache_enabled = (os.environ.get("JARVIS_REPORT_CACHE_ENABLED") or "true").strip().lower() not in (
+            "0",
+            "false",
+            "no",
+        )
+        cache_path = _report_cache_path(text, voice_id, model_id, output_format)
+        if cache_enabled and cache_path.is_file():
+            log.info("Playing market report from cache: %s", cache_path)
+            if _afplay(cache_path):
+                return
+            log.warning("Cache playback failed; fetching fresh audio.")
 
-    cache_enabled = (os.environ.get("JARVIS_REPORT_CACHE_ENABLED") or "true").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-    )
-    cache_path = _report_cache_path(text, voice_id, model_id, output_format)
-    if cache_enabled and cache_path.is_file():
-        log.info("Playing market report from cache: %s", cache_path)
-        if _afplay(cache_path):
+        raw = _fetch_tts_audio(text, voice_id, model_id, output_format)
+        if raw is not None:
+            if cache_enabled:
+                try:
+                    cache_path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = cache_path.with_suffix(cache_path.suffix + ".tmp")
+                    tmp.write_bytes(raw)
+                    tmp.replace(cache_path)
+                    log.info("Saved market report audio to cache: %s", cache_path)
+                except OSError as e:
+                    log.warning("Could not save report cache: %s", e)
+            _afplay(cache_path if cache_path.is_file() else _write_temp_mp3(raw))
             return
-        log.warning("Cache playback failed; fetching fresh audio.")
 
-    raw = _fetch_tts_audio(text, voice_id, model_id, output_format)
-    if raw is None:
-        log.info("Market report text: %s", text)
-        return
-    if cache_enabled:
-        try:
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = cache_path.with_suffix(cache_path.suffix + ".tmp")
-            tmp.write_bytes(raw)
-            tmp.replace(cache_path)
-            log.info("Saved market report audio to cache: %s", cache_path)
-        except OSError as e:
-            log.warning("Could not save report cache: %s", e)
-    _afplay(cache_path if cache_path.is_file() else _write_temp_mp3(raw))
+    log.info("Market report text: %s", text)
+    if not _say_blocking(text):
+        log.warning("No voice output available for market report (ElevenLabs and say fallback both failed).")
 
 
 def _write_temp_mp3(raw: bytes) -> Path:
@@ -843,7 +865,7 @@ _claude_session_id, _claude_session_started = _load_or_create_session_id()
 def ask_claude(text: str) -> str:
     global _claude_session_started, _claude_session_id
     cwd = Path(__file__).resolve().parent
-    args = [CLAUDE_BIN, "-p", text]
+    args = [CLAUDE_BIN, "-p", text, "--allowed-tools", "WebSearch,WebFetch"]
     if _claude_session_started:
         args += ["--resume", _claude_session_id]
     else:
@@ -941,21 +963,19 @@ def _speak_with_barge_in(
 ) -> bool:
     """Speaks `text`, watching the mic for a repeat 'Hey Jarvis' while it
     plays. Returns True if interrupted (caller should record the next
-    question immediately), False once playback finishes naturally."""
+    question immediately), False once playback finishes naturally. Falls
+    back to the local macOS `say` command if ElevenLabs is unavailable."""
     voice_id, model_id, output_format = elevenlabs_env_config()
-    if not voice_id:
-        log.warning("Set ELEVENLABS_VOICE_ID in the environment for spoken output.")
+    raw = _fetch_tts_audio(text, voice_id, model_id, output_format) if voice_id else None
+    if raw is not None:
+        cmd = ["afplay", str(_write_temp_mp3(raw))]
+    else:
         log.info("Text: %s", text)
-        return False
-    raw = _fetch_tts_audio(text, voice_id, model_id, output_format)
-    if raw is None:
-        log.info("Text: %s", text)
-        return False
-    path = _write_temp_mp3(raw)
+        cmd = ["say", "-v", JARVIS_SAY_VOICE, text]
     model.reset()
     interrupted = False
     with _speech_lock:
-        proc = subprocess.Popen(["afplay", str(path)])
+        proc = subprocess.Popen(cmd)
         try:
             while proc.poll() is None:
                 if _shutdown_event.is_set():
@@ -1064,11 +1084,17 @@ def _set_state(state: str) -> None:
 # --- market alerts -------------------------------------------------------------
 
 # jarvis_alerts.json holds a JSON list of rules, e.g.:
-#   [{"symbol": "VIX", "condition": "above", "value": 25, "cooldown_min": 60}]
+#   [{"symbol": "VIX", "condition": "above", "value": 25, "cooldown_min": 60},
+#    {"symbol": "S&P 500", "condition": "pct_below", "value": -1.0, "cooldown_min": 60}]
 # Valid symbols: S&P 500, Dow Jones, Nasdaq, Or, EUR/USD, VIX, US10Y (the exact
-# keys fetch_market_data() produces). condition is "above" or "below".
+# keys fetch_market_data() produces). condition is one of:
+#   "above" / "below"         — compares the instrument's last price to `value`.
+#   "pct_above" / "pct_below" — compares its %-change vs previous close to `value`
+#                               (use this for daily-move alerts so the threshold
+#                               doesn't go stale as the underlying price moves).
 ALERTS_CONFIG_PATH = Path(__file__).resolve().parent / "jarvis_alerts.json"
 _VALID_ALERT_SYMBOLS = {"S&P 500", "Dow Jones", "Nasdaq", "Or", "EUR/USD", "VIX", "US10Y"}
+_VALID_ALERT_CONDITIONS = ("above", "below", "pct_above", "pct_below")
 
 _alert_state: dict[tuple, dict] = {}
 
@@ -1091,7 +1117,7 @@ def load_alert_rules() -> list[dict]:
             continue
         symbol = rule.get("symbol")
         condition = rule.get("condition")
-        if symbol not in _VALID_ALERT_SYMBOLS or condition not in ("above", "below"):
+        if symbol not in _VALID_ALERT_SYMBOLS or condition not in _VALID_ALERT_CONDITIONS:
             log.warning("Skipping invalid alert rule: %s", rule)
             continue
         try:
@@ -1111,16 +1137,25 @@ def check_alerts(market: dict[str, tuple[float, float]]) -> None:
         symbol = rule["symbol"]
         if symbol not in market:
             continue
-        last, _pct = market[symbol]
+        last, pct = market[symbol]
         condition, value = rule["condition"], rule["value"]
-        crossed = last > value if condition == "above" else last < value
+        is_pct = condition.startswith("pct_")
+        measured = pct if is_pct else last
+        above = condition in ("above", "pct_above")
+        crossed = measured > value if above else measured < value
         key = (symbol, condition, value)
         state = _alert_state.setdefault(key, {"active": False, "last_fired": 0.0})
         now = time.time()
         cooldown_s = rule["cooldown_min"] * 60.0
         if crossed and (not state["active"] or (now - state["last_fired"]) >= cooldown_s):
-            direction = "au-dessus de" if condition == "above" else "en dessous de"
-            speak(f"Alerte marché : {symbol} est passé {direction} {value:g}, actuellement à {last:g}.")
+            direction = "au-dessus de" if above else "en dessous de"
+            if is_pct:
+                speak(
+                    f"Alerte marché : {symbol} est passé {direction} {value:g}% "
+                    f"sur la journée, actuellement à {pct:+.2f}%."
+                )
+            else:
+                speak(f"Alerte marché : {symbol} est passé {direction} {value:g}, actuellement à {last:g}.")
             state["last_fired"] = now
         state["active"] = crossed
 
@@ -1312,6 +1347,17 @@ def run_dashboard_server() -> None:
 
 # --- orchestration --------------------------------------------------------------
 
+def run_startup_briefing() -> None:
+    """Speaks the market report once, automatically, shortly after Jarvis
+    launches — independent of the double-clap trigger."""
+    try:
+        report = build_market_report()
+    except Exception as e:
+        log.warning("Could not build startup market report: %s", e)
+        return
+    speak_market_report(report)
+
+
 def run_double_clap_actions() -> None:
     """Run outside the mic loop so subprocess calls / sleeps do not stall capture."""
     screens = get_screens()
@@ -1372,6 +1418,7 @@ def main() -> int:
     threading.Thread(target=run_dashboard_server, daemon=True).start()
     wakeword_thread = threading.Thread(target=run_wakeword_listener, args=(input_idx,), daemon=True)
     wakeword_thread.start()
+    threading.Thread(target=run_startup_briefing, daemon=True).start()
 
     def handle_confirmed_clap(t: float) -> None:
         nonlocal first_clap_time, last_logged_double

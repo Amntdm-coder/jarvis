@@ -1,0 +1,5 @@
+[
+  {"symbol": "VIX", "condition": "above", "value": 25, "cooldown_min": 60},
+  {"symbol": "S&P 500", "condition": "pct_below", "value": -1.0, "cooldown_min": 60},
+  {"symbol": "US10Y", "condition": "above", "value": 4.5, "cooldown_min": 60}
+]
