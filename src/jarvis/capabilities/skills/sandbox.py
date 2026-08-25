@@ -33,7 +33,7 @@ def validate_in_sandbox(skill_dir, manifest: SkillManifest) -> None:
 
     try:
         import docker
-        from docker.errors import BuildError, ContainerError, DockerException
+        from docker.errors import BuildError, DockerException
     except ImportError as e:
         raise SkillValidationError(
             "docker SDK not installed — run `pip install -e '.[skills]'`"
@@ -55,19 +55,49 @@ def validate_in_sandbox(skill_dir, manifest: SkillManifest) -> None:
     except BuildError as e:
         raise SkillValidationError(f"{manifest.name}: sandbox image build failed: {e}") from e
 
+    container = None
     try:
         log.info("Running self-test for skill %r in sandbox...", manifest.name)
-        output = client.containers.run(
+        # detach + explicit container.wait(timeout=...): run()'s own `timeout`
+        # kwarg is not a real execution timeout (it's silently ignored — run()
+        # calls container.wait() internally with no kwargs at all), so a
+        # hung self-test would otherwise block validation forever.
+        container = client.containers.run(
             image_tag,
-            remove=True,
+            detach=True,
             network_disabled=True,
             mem_limit="256m",
-            timeout=_SELF_TEST_TIMEOUT_S,
         )
-        log.info("%s: sandbox self-test passed. Output: %s", manifest.name, output.decode(errors="replace").strip()[:500])
-    except ContainerError as e:
+        try:
+            result = container.wait(timeout=_SELF_TEST_TIMEOUT_S)
+        except Exception as e:
+            raise SkillValidationError(
+                f"{manifest.name}: sandbox self-test timed out after "
+                f"{_SELF_TEST_TIMEOUT_S}s"
+            ) from e
+
+        output = container.logs(stdout=True, stderr=True)
+        exit_status = result.get("StatusCode", -1)
+        if exit_status != 0:
+            raise SkillValidationError(
+                f"{manifest.name}: sandbox self-test failed (exit {exit_status}): "
+                f"{output.decode(errors='replace').strip()[:500]}"
+            )
+        log.info(
+            "%s: sandbox self-test passed. Output: %s",
+            manifest.name,
+            output.decode(errors="replace").strip()[:500],
+        )
+    except SkillValidationError:
+        raise
+    except Exception as e:
         raise SkillValidationError(f"{manifest.name}: sandbox self-test failed: {e}") from e
     finally:
+        if container is not None:
+            try:
+                container.remove(force=True)
+            except Exception:
+                pass
         try:
             client.images.remove(image_tag, force=True)
         except Exception:
